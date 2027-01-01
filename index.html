@@ -48,8 +48,60 @@ const mig=()=>{S.parts.forEach(p=>{if(p.len==null)p.len=LN(p.cust,p.no);if(p.no=
 let LD=0;const SHEET_URL='https://script.google.com/macros/s/AKfycbyMzUoxd0XSh5LXx3NIHhY8DUlIs-CSAprWkjgUnqBuNuFc5Yo_0AoxZG0BHS7J0u6kfg/exec';if(/^https/.test(SHEET_URL))S.url=SHEET_URL;
 const GS=window.google&&google.script&&google.script.run;
 const U={tab:'f',who:'',cust:'',part:'',q:'',pt:'',lbl:'',res:null,admin:false,msg:'',an:null,stpl:'',lab:{}};let on=false,last=['',0];
-const post=o=>{if(o.state&&!LD&&(GS||S.url))return;if(GS)GS.withFailureHandler(()=>{U.msg=' (Sheet sync failed)'}).appSave(JSON.stringify(o));else if(S.url)fetch(S.url,{method:'POST',body:JSON.stringify(o)}).catch(()=>{U.msg=' (Sheet sync failed)'})};
-const save=()=>{try{localStorage.setItem(K,JSON.stringify(S))}catch(e){}post({state:{pw:S.pw,who:S.who,parts:S.parts,aud:S.aud,fmt:S.fmt||{}}})};
+// AHT offline queue: records are retained until verified in the central Sheet.
+// Offline inspection is a PENDING quality result, never a release approval.
+const QKEY='aht_fpa_outbox_v1';
+function fpaQueue(){const raw=localStorage.getItem(QKEY);return raw?JSON.parse(raw):[]}
+function fpaStore(q){localStorage.setItem(QKEY,JSON.stringify(q))}
+function fpaCache(){try{localStorage.setItem(K,JSON.stringify(S))}catch(e){U.msg='Device storage is full; pending records remain in the outbox.'}}
+function fpaRow(r){return [new Date(r.ts).toISOString(),r.who,r.cust,r.part,r.mode,r.res,r.why,r.qr]}
+function fpaKey(row){return JSON.stringify([Date.parse(row[0]),...row.slice(1,8).map(x=>String(x??''))])}
+function fpaRead(){if(GS)return new Promise((ok,no)=>GS.withSuccessHandler(s=>{try{ok(JSON.parse(s))}catch(e){no(e)}}).withFailureHandler(no).appLoad());return fetch(S.url+'?d=1',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Sheet unavailable');return r.json()})}
+function fpaWrite(o){if(GS)return new Promise((ok,no)=>GS.withSuccessHandler(ok).withFailureHandler(no).appSave(JSON.stringify(o)));return fetch(S.url,{method:'POST',body:JSON.stringify(o)}).then(r=>{if(!r.ok)throw Error('Sheet write not confirmed');return r})}
+const post=o=>{if(!navigator.onLine||!LD)return;fpaWrite(o).catch(()=>{U.msg='Sheet sync failed; refresh before changing the master.';draw()})};
+const save=()=>{fpaCache();post({state:{pw:S.pw,who:S.who,parts:S.parts,aud:S.aud,fmt:S.fmt||{}}})};
+function fpaApply(d){
+ if(!d||!Array.isArray(d.rec)||!d.state)throw Error('Invalid central records');
+ LD=1;Object.assign(S,d.state);mig();
+ S.rec=d.rec.map(r=>({ts:Date.parse(r[0]),t:new Date(r[0]).toLocaleString('en-GB'),who:r[1],cust:r[2],part:r[3],mode:r[4],res:r[5],why:r[6],qr:r[7]}));
+ const keys=new Set(d.rec.map(fpaKey));
+ for(const q of fpaQueue())if(!keys.has(fpaKey(fpaRow(q.record))))S.rec.push({...q.record,res:'PENDING',why:'Not synced yet: '+q.record.why});
+ fpaCache();
+}
+let fpaBusy=false;
+async function fpaSync(){
+ if(fpaBusy||!navigator.onLine)return;fpaBusy=true;
+ const perform=async()=>{
+  let d=await fpaRead();if(!d||!Array.isArray(d.rec)||!d.state)throw Error('Sheet not ready');
+  // Each row has a stable timestamp and fields. Read before retrying a potentially committed write.
+  for(const entry of fpaQueue().slice(0,4)){
+   let q=fpaQueue().find(x=>x.id===entry.id);if(!q)continue;
+   let row=fpaRow(q.record),keys=new Set(d.rec.map(fpaKey));
+   if(!keys.has(fpaKey(row))){
+    // An offline draft remains PENDING on the central sheet. It requires a fresh ONLINE QA scan.
+    // An online OK can be downgraded if the current master or duplicate status changed.
+    if(q.record.res==='OK'){
+      const master=(d.state.parts||[]).find(x=>x.no===q.record.part&&x.cust===q.record.cust);
+      const duplicate=q.record.mode==='FPA'&&d.rec.some(r=>r[3]===q.record.part&&r[4]==='FPA'&&r[5]==='OK'&&r[7]===q.record.qr);
+      if(!master||JSON.stringify(master.m)!==q.master){q.record.res='PENDING';q.record.why='Master changed; online QA recheck required.'}
+      else if(duplicate){q.record.res='NG';q.record.why='This label was already scanned (duplicate)'}
+      // Persist any downgrade before writing so retries keep the exact same row.
+      fpaStore(fpaQueue().map(x=>x.id===q.id?q:x));row=fpaRow(q.record);
+    }
+    try{await fpaWrite({rec:row})}catch(e){/* A response may have been lost after commit. Verify. */}
+    d=await fpaRead();
+    if(!d||!Array.isArray(d.rec)||!d.state)throw Error('Confirmation unavailable');
+    if(!d.rec.some(r=>fpaKey(r)===fpaKey(row)))break;
+   }
+   fpaStore(fpaQueue().filter(x=>x.id!==q.id));
+   if(U.res&&U.res.id===q.id)U.res={res:q.record.res,x:q.record.why?[q.record.why]:[],id:q.id};
+  }
+  fpaApply(d);
+ };
+ try{if(navigator.locks)await navigator.locks.request('aht-fpa-sync',{ifAvailable:true},async lock=>{if(lock)await perform()});else await perform()}
+ catch(e){LD=0;U.msg='Central sync unavailable. Pending records retained.'}
+ finally{fpaBusy=false;if(!on)draw()}
+}
 const $=id=>document.getElementById(id),E=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const core=p=>p.replace(/-(LH|RH)$/,'').toUpperCase(),nz=s=>s.toUpperCase().replace(/O/g,'0').replace(/[IL]/g,'1').replace(/[^A-Z0-9]/g,'');
 const P=()=>S.parts.find(p=>p.no==U.part),now=()=>new Date().toLocaleString('en-GB');
@@ -94,30 +146,40 @@ async function cam(){const bd=window.BarcodeDetector?new BarcodeDetector({format
 function stop(){on=false;const v=$('v');if(v&&v.srcObject){v.srcObject.getTracks().forEach(t=>t.stop());v.srcObject=null}}
 async function gal(el){const f=el.files[0];el.value='';if(!f)return;if(!P()){alert('Select a part first');return}try{const im=await createImageBitmap(f);let r=null;for(const k of [1,.6,.4,.25]){const w=Math.round(Math.min(im.width,2000)*k),h=Math.round(im.height*(w/im.width)),c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d',{willReadFrequently:true});g.drawImage(im,0,0,w,h);if(window.jsQR){const q=jsQR(g.getImageData(0,0,w,h).data,w,h);if(q&&q.data){r=q.data;break}}if(window.BarcodeDetector){const a=await new BarcodeDetector({formats:['qr_code']}).detect(c);if(a[0]){r=a[0].rawValue;break}}}if(r)add(r);else{U.msg='No QR found in this image. Crop closer to the QR and try again.';draw()}}catch(e){U.msg='Could not open the image.';draw()}}
 async function srvOcr(f){const im=await createImageBitmap(f),k=Math.min(1,1800/Math.max(im.width,im.height)),c=document.createElement('canvas');c.width=im.width*k;c.height=im.height*k;c.getContext('2d').drawImage(im,0,0,c.width,c.height);const b=c.toDataURL('image/jpeg',.9).split(',')[1];if(GS)return await new Promise((ok,no)=>GS.withSuccessHandler(ok).withFailureHandler(no).appOcr(b));const r=await fetch(S.url,{method:'POST',body:JSON.stringify({ocr:b,mime:'image/jpeg'})}),j=await r.json();if(j.err)throw new Error(j.err);return j.text}
-async function ocr(el){const f=el.files[0];el.value='';if(!f)return;const s=$('ocs');if(s)s.textContent='Reading the photo...';let t='';
+async function ocr(el){const f=el.files[0];el.value='';if(!f)return;if(!navigator.onLine){alert('Offline: read the printed label and type its text manually.');return;}const s=$('ocs');if(s)s.textContent='Reading the photo...';let t='';
 if(S.url||GS){try{t=await srvOcr(f)}catch(e){}}
 if(!(t&&t.trim())){try{await new Promise((res,rej)=>{if(window.Tesseract)return res();const x=document.createElement('script');x.src='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';x.onload=res;x.onerror=rej;document.head.appendChild(x)});const im=await createImageBitmap(f),k=Math.min(1,1500/Math.max(im.width,im.height)),cv=document.createElement('canvas');cv.width=im.width*k;cv.height=im.height*k;const cx=cv.getContext('2d');cx.filter='grayscale(1) contrast(1.6)';cx.drawImage(im,0,0,cv.width,cv.height);if(!window.TW){window.TW=await Tesseract.createWorker('eng');await TW.setParameters({tessedit_pageseg_mode:'11'})}t=(await TW.recognize(cv)).data.text}catch(e){}}
 if(!(t&&t.trim())){if(s)s.textContent='Could not read the photo. Type the label text, or use the buttons below.';return}
 U.pt=t;if(U.tab=='s'&&U.q){const f2=parseT({...P(),rev:''},U.q,U.stpl)||[],T=nz(t);f2.forEach((z,i)=>{U.lab[i]=alts(z).some(a=>T.includes(nz(a)))})}draw()}
-function run(){const p=P();if(!U.who){alert('Select your name first');return}if(!U.q){alert('Scan the QR first');return}
+function run(){if(U.res&&U.res.res==='PENDING'){alert('This scan is already queued. Reset before checking another label.');return}const p=P();if(!p||!p.m){alert('Select a verified master first.');return}if(!U.who){alert('Select your name first');return}if(!U.q){alert('Scan the QR first');return}
 const bd=U.tab=='b',x=chk(p,U.q,bd);
 if(p.m){const L=labStatus(p,U.q,U.pt);L.forEach(l=>{if(l.h&&!l.m&&!l.ok)x.push(l.n+': '+l.v)});if(L.length){const auto=U.pt.trim()&&L.every(l=>l.ok);if(U.lbl=='ng')x.push('Label text does not match the QR (marked by inspector)');else if(!auto&&U.lbl!='ok')x.push('Confirm the label text: tap "Label matches" or "Label does not match"')}}
-const fin=x.length?'NG':'OK';U.res={res:fin,x};
-const rc={ts:Date.now(),t:now(),who:U.who,cust:p.cust,part:p.no,mode:bd?'FPA-BACKDATE':'FPA',res:fin,why:x.join('; '),qr:U.q};S.rec.push(rc);save();post({rec:[new Date(rc.ts).toISOString(),rc.who,rc.cust,rc.part,rc.mode,rc.res,rc.why,rc.qr]});draw()}
-function saveM(){const p=P(),q=U.q,pp={...p,rev:''};const f=parseT(pp,q,U.stpl);if(!f){alert('The template does not match the scanned QR.');return}
+ const fin=x.length?'NG':'OK';
+ const provisional=!navigator.onLine||!LD;
+ const queue=fpaQueue();let ts=Date.now();
+ while(queue.some(r=>r.record.ts===ts)||S.rec.some(r=>r.ts===ts))ts++;
+ const id=crypto.randomUUID?crypto.randomUUID():String(ts)+'-'+Math.random();
+ const rc={ts,t:new Date(ts).toLocaleString('en-GB'),who:U.who,cust:p.cust,part:p.no,mode:bd?'FPA-BACKDATE':'FPA',res:provisional?'PENDING':fin,why:provisional?('Offline inspection — local '+fin+'; online QA recheck required before release. '+x.join('; ')):x.join('; '),qr:U.q};
+ try{fpaStore([...queue,{id,record:rc,master:JSON.stringify(p.m)}])}catch(e){alert('Not saved: device storage unavailable. Keep the label for online checking.');return}
+ S.rec.push({...rc,res:'PENDING',why:'Awaiting central confirmation. '+rc.why});fpaCache();
+ U.res={res:'PENDING',x:[provisional?'Offline draft saved. Online QA recheck required.':'Awaiting central confirmation.'],id};draw();
+ if(navigator.onLine)fpaSync();
+}
+
+function saveM(){if(!navigator.onLine||!LD){alert('Master changes require internet and a current central connection.');return}const p=P(),q=U.q,pp={...p,rev:''};const f=parseT(pp,q,U.stpl);if(!f){alert('The template does not match the scanned QR.');return}
 if(/[^\x20-\x7E]/.test(q)){alert('The QR contains non-English or hidden characters.');return}
 if(p.len&&q.length!=p.len){if(!confirm('This QR has '+q.length+' characters but the current requirement for this part is '+p.len+'.\n\nPress OK only if the customer has changed the label format. The new requirement will be '+q.length+' characters.'))return;const lr=prompt('Reason for the change (for example: customer letter or drawing revision)');if(!lr){alert('A reason is required.');return}S.aud.push([now(),U.admin,'QR LENGTH '+p.len+'->'+q.length+' '+p.no,lr]);p.len=q.length}
 const rv=f.find(t=>t.k=='REV'),old=p.m;if(old)p.hist=(p.hist||[]).concat([old]);
 p.m={ver:(old?old.ver:0)+1,tpl:U.stpl,qr:q,ex:(U.ex!=null?U.ex:(old&&old.ex?old.ex.join('\n'):(EX0[p.cust]||[]).join('\n'))).split('\n').map(s=>s.trim()).filter(Boolean),lab:f.map((t,i)=>U.lab[i]!==false?i:-1).filter(i=>i>=0),by:U.admin,at:now()};
 if(rv)p.rev=rv.v;if(STRICT.includes(p.cust)&&!p.len)p.len=q.length;p.st='verified';S.aud.push([now(),U.admin,'MASTER v'+p.m.ver,p.no]);save();rs();alert('Master v'+p.m.ver+' saved for '+p.no);draw()}
-function adm(a){if(!U.admin)return;const p=P();
+function adm(a){if(!navigator.onLine||!LD){alert('Admin changes require internet.');return}if(!U.admin)return;const p=P();
 if(a=='iw'){const n=prompt('Inspector name');if(n){S.who.push(n.trim());S.aud.push([now(),U.admin,'ADD INSPECTOR',n])}}
 if(a=='ap'){const c=prompt('Customer ('+Object.keys(C).join(', ')+' or a new name)'),no=prompt('Part number'),L=+prompt('Number of characters in the QR (0 if not fixed by the customer)','0');if(c&&no){S.parts.push({no:no.trim(),cust:c.trim(),len:L||0,st:'pending'});S.aud.push([now(),U.admin,'ADD PART',no])}}
 if(a=='ep'&&p){const no=prompt('Part number',p.no),L=+prompt('Number of characters in the QR (0 if not fixed)',p.len||0),r=prompt('Reason for the change');if(no&&r){S.aud.push([now(),U.admin,'EDIT '+p.no+'->'+no+' length '+(p.len||0)+'->'+L,r]);p.no=no.trim();p.len=L||0;U.part=p.no}}
 if(a=='fm'){const c=prompt('Customer name (for example Tata Ficosa)');if(c){const n=prompt('Known formats for this customer (separate several with ||). {PART} {REV} {N6}=6 digits {DATE}=dd/mm/yyyy {D6}=ddmmyy {T}=hh:mm:ss {MY}=mmyy {*}=any text. Other characters are written as they are.',FM(c.trim()).join(' || '));if(n!==null){S.fmt=S.fmt||{};S.fmt[c.trim()]=n.split('||').map(s=>s.trim()).filter(Boolean);S.aud.push([now(),U.admin,'FORMAT '+c.trim(),n])}}}
 if(a=='pw'){const n=prompt('New password');if(n)S.pw=n}
 save();draw()}
-function gate(){const w=prompt('Password');if(w===S.pw){const n=prompt('Your name (QA Head / QA Engineer)');if(n){U.admin=n;draw()}}else if(w!==null)alert('Wrong password')}
+function gate(){if(!navigator.onLine||!LD){alert('Admin login requires internet.');return}const w=prompt('Password');if(w===S.pw){const n=prompt('Your name (QA Head / QA Engineer)');if(n){U.admin=n;draw()}}else if(w!==null)alert('Wrong password')}
 function mt(){const d=$('lf'),p=P();if(!d||!p||!p.m)return;if(!U.q){d.innerHTML='Scan the QR to see what must be printed on the label.';return}const L=labStatus(p,U.q,U.pt);d.innerHTML=L.map(l=>`<div>${l.m?'👁':U.pt?(l.ok?'✔':'✖'):'•'} ${E(l.n)}: <b>${E(l.v)}</b>${l.m?' (check by eye)':''}</div>`).join('')}
 const scanBox=()=>`<video id="v" playsinline muted style="display:none"></video><button onclick="cam()">📷 Scan QR with camera</button><input type="file" id="gl" accept="image/*" style="display:none" onchange="gal(this)"><button class="g" onclick="$('gl').click()">🖼 Upload QR image from gallery</button><input id="sc" placeholder="Barcode scanner: scan here, or paste the QR text and press Enter" onkeydown="if(event.key=='Enter'){add(this.value);this.value=''}">${U.q?`<div class="qr">${E(U.q)}<br><b>${U.q.length} characters</b></div>`:''}<div class="warn">${E(U.msg)}</div>`;
 const ocrBox=()=>`<details ${U.pt?'open':''}><summary class="mu">Read the label text from a photo (optional)</summary><input type="file" id="ph" accept="image/*" capture="environment" style="display:none" onchange="ocr(this)"><button class="g" onclick="$('ph').click()">🔤 Read label photo</button><div class="mu" id="ocs"></div><textarea id="pt" oninput="U.pt=this.value;mt()" rows="3" placeholder="Label text (filled from the photo, or type it)">${E(U.pt)}</textarea></details>`;
@@ -128,20 +190,23 @@ if(U.tab=='f'||U.tab=='b'){h+=pick();if(p&&!p.m)h+=`<div class="card warn">The m
 if(p&&p.m){h+=`<div class="card"><b>${U.tab=='b'?'Back-date FPA (date check off)':'FPA'}</b> <span class="mu">${E(p.cust)} · master v${p.m.ver}${p.len?' · '+p.len+' characters':''}</span>${scanBox()}</div>`;
 if(p.m.lab.length||(p.m.ex||[]).length)h+=`<div class="card"><b>Label text check</b><div class="mu" id="lf"></div>${ocrBox()}<div class="row2"><button class="${U.lbl=='ok'?'sel':'g'}" onclick="U.lbl='ok';draw()">✔ Label matches</button><button class="${U.lbl=='ng'?'selng':'g'}" onclick="U.lbl='ng';draw()">✖ Label does not match</button></div></div>`;
 h+=`<div class="card"><button onclick="run()">Check</button><button class="g" onclick="rs();draw()">Reset</button></div>`;
-if(U.res)h+=`<div class="res ${U.res.res=='OK'?'ok':'ng'}">${U.res.res=='OK'?'✔ OK':'✖ NOT OK'}<small>${U.res.res=='OK'?'FPA OK':U.res.x.map(E).join('<br>')}</small></div>`}}
+if(U.res)h+=`<div class="res ${U.res.res=='OK'?'ok':'ng'}">${U.res.res=='PENDING'?'⏳ PENDING — DO NOT RELEASE':U.res.res=='OK'?'✔ OK':'✖ NOT OK'}<small>${U.res.res=='OK'?'FPA OK':U.res.x.map(E).join('<br>')}</small></div>`}}
 if(U.tab=='r')h+=`<div class="card"><div class="mu">From date / To date</div><input type="date" value="${U.df||''}" onchange="U.df=this.value;draw()"><input type="date" value="${U.dt||''}" onchange="U.dt=this.value;draw()"><button onclick="csv()">⬇ Export CSV (${fr().length} records)</button></div><div class="card tw"><table><tr><th>Time<th>Name<th>Part<th>Type<th>Result<th>Reason</tr>${fr().slice(0,200).map(r=>`<tr><td>${r.t}<td>${E(r.who)}<td>${E(r.part)}<td>${r.mode}<td>${r.res}<td>${E(r.why)}</tr>`).join('')}</table></div>`;
 if(U.tab=='a'||U.tab=='s'){if(!U.admin)h+=`<div class="card"><button onclick="gate()">🔒 QA Head / QA Engineer login</button></div>`;
 else if(U.tab=='a')h+=`<div class="card"><b>${E(U.admin)}</b><button onclick="U.tab='s';rs();draw()">⚙ Master Setup (scan one label per part)</button><button class="g" onclick="adm('iw')">+ Add inspector</button><button class="g" onclick="adm('ap')">+ Add part</button><select onchange="U.part=this.value;draw()"><option value="">Select a part to edit</option>${S.parts.map(x=>`<option ${x.no==U.part?'selected':''}>${E(x.no)}</option>`)}</select><button class="g" onclick="adm('ep')">✎ Edit part</button><button class="g" onclick="adm('fm')">Customer formats</button><button class="g" onclick="adm('pw')">Change password</button><button class="g" onclick="U.admin=false;draw()">Logout</button></div>
 <div class="card mu">Parts with master: ${S.parts.filter(x=>x.m).length} of ${S.parts.length}</div><div class="card tw"><table>${S.aud.slice(-20).reverse().map(a=>'<tr>'+a.map(c=>'<td>'+E(c)).join('')+'</tr>').join('')}</table></div>`;
 else{h+=pick();if(p){h+=`<div class="card"><b>Master Setup</b> <span class="mu">${E(p.no)}${p.m?' · current v'+p.m.ver+' (saving creates v'+(p.m.ver+1)+')':' · no master yet'}</span>${scanBox()}</div>`;
 if(U.q&&U.an){const f=parseT({...p,rev:''},U.q,U.stpl);h+=`<div class="card"><b>Detected format</b>${U.an.w.map(w=>`<div class="warn">⚠ ${E(w)}</div>`).join('')}<div class="mu">Format template (change only if needed)</div><input value="${E(U.stpl)}" onchange="U.stpl=this.value;draw()">${f?`<div class="mu">Tick the fields that are printed on the label</div>`+f.map((t,i)=>`<label class="mu" style="display:block"><input type="checkbox" style="width:auto" ${U.lab[i]!==false?'checked':''} onchange="U.lab[${i}]=this.checked"> ${E(nm(t.k))}: <b>${E(t.v)}</b></label>`).join(''):'<div class="warn">The template does not match this QR.</div>'}<div class="mu">Extra text printed on the label that is NOT in the QR (one per line, for example LH or RH, or the part description)</div><textarea rows="2" oninput="U.ex=this.value" placeholder="LH">${E(U.ex!=null?U.ex:(p.m&&p.m.ex?p.m.ex.join('\n'):(EX0[p.cust]||[]).join('\n')))}</textarea>${ocrBox()}<button onclick="saveM()">Save master v${(p.m?p.m.ver:0)+1}</button></div>`}}}}
-m.innerHTML=h;mt()}
+m.innerHTML=(fpaQueue().length||!navigator.onLine?`<div class="card warn">${navigator.onLine?'Online':'Offline'} · ${fpaQueue().length} record(s) awaiting central confirmation. <button class="g" onclick="fpaSync()">Sync now</button></div>`:'')+h;mt()}
 function fr(){const f=U.df?Date.parse(U.df):0,t=U.dt?Date.parse(U.dt)+864e5:1e15;return S.rec.filter(r=>(r.ts||0)>=f&&(r.ts||0)<t).slice().reverse()}
 function csv(){const t=['Time,Name,Customer,Part,Type,Result,Reason'].concat(fr().reverse().map(r=>[r.t,r.who,r.cust,r.part,r.mode,r.res,r.why].map(v=>'"'+String(v).replace(/"/g,'')+'"').join(','))).join('\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+t],{type:'text/csv'}));a.download='FPA_records.csv';a.click()}
 //BOOT
+try{const pending=fpaQueue();for(const q of pending)if(!S.rec.some(r=>r.ts===q.record.ts))S.rec.push({...q.record,res:'PENDING',why:'Not synced: '+q.record.why})}catch(e){alert('Offline outbox cannot be read. Do not clear browser storage.')}
 draw();
-const ld=d=>{LD=1;if(d.state)Object.assign(S,d.state);mig();S.rec=d.rec.map(r=>({ts:Date.parse(r[0]),t:new Date(r[0]).toLocaleString('en-GB'),who:r[1],cust:r[2],part:r[3],mode:r[4],res:r[5],why:r[6],qr:r[7]}));draw()};
-if(GS)GS.withSuccessHandler(s=>ld(JSON.parse(s))).appLoad();else if(S.url)fetch(S.url+'?d=1').then(r=>r.json()).then(ld).catch(()=>{});
+if(navigator.onLine)fpaSync();
+window.addEventListener('online',()=>fpaSync());
+window.addEventListener('offline',()=>{LD=0;U.admin=false;if(!on)draw()});
+setInterval(()=>{if(navigator.onLine&&(fpaQueue().length||U.tab==='r')&&!on)fpaSync()},30000);
 </script>
 <!-- AHT INSTALLATION ONLY -->
 <script>if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("./aht-sw.js").then(r=>r.update()).catch(e=>console.warn("AHT install service worker:",e)));}</script>
